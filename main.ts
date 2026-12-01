@@ -594,13 +594,18 @@ function variantMapBack(moves, v) {
 }
 
 // Phase-1 collection counts: solutions at minimal depth, then at
-// depth+1/+2/+3. Node budgets per collection run (they rarely bind; the
-// solution caps bind). Tuned on the practice set: 800/600 with 10 move
-// orders per variant scores 727,974 in ~39s. Raising to 1400/700 gains
-// nothing further (same solutions); dropping DEEP to 500 loses i010's
-// 17-move solution, and dropping the 10th move order loses i002's 17.
-const P1_MIN_SOL = 800, P1_MIN_NODES = 2000000;
-const P1_DEEP_SOL = 600, P1_DEEP_NODES = 1500000;
+// depth+1/+2. Node budgets per collection run (they rarely bind; the
+// solution caps bind). TRIMMED for the grader's 60s wall (the full
+// 800/600 config scored the same 727,974 but ran ~39s on this VM and
+// TIMED OUT on the grader, which is ~1.5-2x slower; v2 at 29.4s passed,
+// so the safe budget is ~25s of this VM's time):
+//   MIN 400, depth+1 cap 100, depth+2 cap 550, depth+3 run REMOVED.
+// The depth+3 run contributed no winning solution; the depth+2 pool
+// needs cap 550 for i010's 17-move solution (lost at 500), and the
+// depth+1 pool needs cap 100 for i006's 19 (lost at 50). 10 move orders
+// per variant, 6 variants, single-move pre-moves. Scores 727,974 in ~22s.
+const P1_MIN_SOL = 400, P1_MIN_NODES = 2000000;
+const P1_DEEP_SOL = 100, P1_DEEP2_SOL = 550, P1_DEEP_NODES = 1500000;
 // heuristic and phase-1 move list for each. Deduplicated by phase-1 move string.
 // `order` is a fixed permutation of the 18 moves (one per variant), so the DFS
 // finds a different solution set per variant.
@@ -623,8 +628,8 @@ function collectCandidates(vcube, orders) {
     const d1 = r1.sols.length > 0 ? r1.sols[0].length : -1;
     if (d1 > 0) {
       if (d1 < 12) harvest(phase1CollectAtCoord(tw0, fl0, sl0, d1 + 1, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
-      if (d1 < 11) harvest(phase1CollectAtCoord(tw0, fl0, sl0, d1 + 2, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
-      if (d1 < 10) harvest(phase1CollectAtCoord(tw0, fl0, sl0, d1 + 3, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
+      if (d1 < 11) harvest(phase1CollectAtCoord(tw0, fl0, sl0, d1 + 2, P1_DEEP2_SOL, P1_DEEP_NODES, order).sols);
+      // No depth+3 run: it contributed no winning solution on the practice set.
     }
   }
   return out;
