@@ -10,8 +10,9 @@
 //   Phase 2 (U/D quarter turns + half turns only): solve inside G1. Coordinates:
 //   corner permutation (8!), U/D edge permutation (8!), E-slice edge permutation (4!).
 //   Pruning tables (E-perm, corner-perm) and (E-perm, UD-edge-perm), built by BFS.
-//   Several phase-1 solutions are tried and the shortest total is kept, which is what
-//   beats a baseline that stops at its first solution.
+//   Six variants of each cube are solved (3 axes x {normal, inverse}) and the
+//   shortest total is kept; phase-2 completions are only searched when they can
+//   beat the current best, and all budgets are fixed node counts.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -139,6 +140,91 @@ function fromFacelets(s) {
     eo[i] = o;
   }
   return { cp, co, ep, eo };
+}
+
+// Rebuild a facelet string from a cubie state (inverse of fromFacelets).
+function faceletString(c) {
+  const s = new Array(54);
+  for (let i = 0; i < 6; i++) s[9 * i + 4] = FACES[i];
+  for (let i = 0; i < 8; i++) {
+    const cc = CORNER_COLOR[c.cp[i]];
+    for (let k = 0; k < 3; k++) s[CORNER_FACELET[i][(k + c.co[i]) % 3]] = cc[k];
+  }
+  for (let i = 0; i < 12; i++) {
+    const ec = EDGE_COLOR[c.ep[i]];
+    s[EDGE_FACELET[i][0]] = c.eo[i] ? ec[1] : ec[0];
+    s[EDGE_FACELET[i][1]] = c.eo[i] ? ec[0] : ec[1];
+  }
+  return s.join('');
+}
+
+// ---------------------------------------------------------------- multi-axis + inverse
+// Whole-cube rotations, used to solve the same cube on a different axis (min2phase's
+// multi-axis trick): rotate the cube so RL or FB becomes the UD axis, solve with the
+// standard machinery, map the moves back. Also the inverse-cube trick: solving the
+// inverse cube and inverting the solution gives another valid solution.
+// Sticker centers (scaled x3, unique per sticker). Layout verified against
+// CORNER_FACELET / EDGE_FACELET in a scratch test (round-trips, single-turn checks,
+// and mapped-back solutions verified to solve the original cube).
+function stickerPoint(i) {
+  const face = (i / 9) | 0, r = (((i % 9) / 3) | 0), c = i % 3;
+  switch (face) {
+    case 0: return [2 * (c - 1), 3, 2 * (r - 1)];       // U
+    case 1: return [3, 2 * (1 - r), 2 * (1 - c)];       // R
+    case 2: return [2 * (c - 1), 2 * (1 - r), 3];       // F
+    case 3: return [2 * (c - 1), -3, 2 * (1 - r)];      // D
+    case 4: return [-3, 2 * (1 - r), 2 * (c - 1)];      // L
+    default: return [2 * (1 - c), 2 * (1 - r), -3];     // B
+  }
+}
+// Rotations as 3D maps: rho2 about z +90deg (R->U), rho3 about x -90deg (F->U).
+const ROT2 = ([x, y, z]) => [-y, x, z];
+const ROT3 = ([x, y, z]) => [x, z, -y];
+function buildPerm(rot) {
+  const perm = new Array(54);
+  const pts = [];
+  for (let i = 0; i < 54; i++) pts.push(stickerPoint(i).join(','));
+  for (let i = 0; i < 54; i++) {
+    const q = rot(stickerPoint(i)).join(',');
+    const j = pts.indexOf(q);
+    if (j < 0) throw new Error('rotation does not map sticker ' + i);
+    perm[i] = j;
+  }
+  return perm;
+}
+const PERM2 = buildPerm(ROT2); // sticker i moves to PERM2[i]
+const PERM3 = buildPerm(ROT3);
+// Relabel maps (original face -> rotated face) for rotateFacelets.
+const FACEMAP2 = [4, 0, 2, 1, 3, 5]; // U->L R->U F->F D->R L->D B->B
+const FACEMAP3 = [5, 1, 0, 2, 4, 3]; // U->B R->R F->U D->F L->L B->D
+// Move maps (rotated face -> original face) for mapMovesBack.
+const FACE_BACK2 = [1, 3, 2, 4, 0, 5]; // U->R D->L R->D L->U F->F B->B
+const FACE_BACK3 = [2, 1, 3, 5, 4, 0]; // U->F D->B F->D B->U R->R L->L
+// Rotate a facelet string by rho (perm + relabel so centers match again).
+function rotateFacelets(s, perm, faceMap) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[perm[i]] = s[i];
+  for (let j = 0; j < 54; j++) {
+    const f = FACES.indexOf(out[j]);
+    out[j] = FACES[faceMap[f]];
+  }
+  return out.join('');
+}
+// Map solution moves from the rotated cube back to the original cube.
+function mapMovesBack(moves, faceBack) {
+  return moves.map((m) => faceBack[(m / 3) | 0] * 3 + (m % 3));
+}
+// Inverse of a cubie state (Kociemba's CubieCube inverse).
+function inverseCube(c) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) { cp[c.cp[i]] = i; co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
+  return { cp, co, ep, eo };
+}
+function invertMoves(moves) {
+  const out = [];
+  for (let i = moves.length - 1; i >= 0; i--) out.push(INV[moves[i]]);
+  return out;
 }
 
 // ---------------------------------------------------------------- combinatorics
@@ -379,7 +465,7 @@ function phase2H(cp, eu, ee) {
 // ---------------------------------------------------------------- phase 1: IDA* collecting solutions at minimal depth
 // Collects up to maxSol solutions (move arrays) of minimal phase-1 length.
 // nodes is a {n} counter shared for the work budget.
-function phase1Collect(maxSol, nodeBudget) {
+function phase1Collect(maxSol, nodeBudget, order) {
   const nodes = { n: 0 };
   const sols = [];
   const path = [];
@@ -396,7 +482,8 @@ function phase1Collect(maxSol, nodeBudget) {
       return sols.length >= maxSol;
     }
     if (depth + h > bound) return false;
-    for (let m = 0; m < 18; m++) {
+    for (let k = 0; k < 18; k++) {
+      const m = order[k];
       const f = (m / 3) | 0;
       if (f === prevFace) continue;
       applyMove(m);
@@ -457,63 +544,206 @@ function phase2Solve(cp0, eu0, ee0, maxDepth, nodeBudget) {
     if (found !== null) break;
     bound++;
   }
-  return found === null ? null : { p2: found, nodes: nodes.n };
+  return { p2: found, nodes: nodes.n };
 }
 
 // ---------------------------------------------------------------- solve one cube
+// Six variants of the same cube: 3 axes (UD, RL, FB) x {normal, inverse}.
+// A solution of a variant maps back to a solution of the original cube.
 // Work budgets (fixed counts, so the run is deterministic):
-//   up to 8 phase-1 solutions at minimal depth, 400k phase-1 nodes;
-//   up to 300k phase-2 nodes per phase-1 solution; if the best total is still
-//   above 21, also try phase-1 depth + 1 (up to 4 solutions).
-function solveCube(cube) {
-  setCube(cube);
-  let best = null; // {moves, len}
-  const trySols = (sols) => {
+//   phase 1: per variant, up to 80 solutions at minimal depth (2M nodes),
+//   plus 40 each at depth+1, depth+2 and depth+3 (1.5M nodes each), collected
+//   with two fixed move orders (identity + the variant's own LCG order), so
+//   the six variants return different, complementary solution sets;
+//   phase 2: one shared budget of 25M nodes per cube, at most 2M per candidate,
+//   and only completions that beat the current best are searched (target pruning).
+// Candidates are pooled across all six variants and tried in order of their lower
+// bound (phase-1 length + phase-2 heuristic), so the best is found early and the
+// rest are pruned.
+const VARIANTS = [
+  { rot: 0, inv: false },
+  { rot: 2, inv: false },
+  { rot: 3, inv: false },
+  { rot: 0, inv: true },
+  { rot: 2, inv: true },
+  { rot: 3, inv: true },
+];
+function variantCube(cube, v) {
+  let c = cube;
+  if (v.rot === 2) c = fromFacelets(rotateFacelets(faceletString(c), PERM2, FACEMAP2));
+  else if (v.rot === 3) c = fromFacelets(rotateFacelets(faceletString(c), PERM3, FACEMAP3));
+  if (c === null) return null;
+  if (v.inv) c = inverseCube(c);
+  return c;
+}
+function variantMapBack(moves, v) {
+  let m = moves;
+  if (v.rot === 2) m = mapMovesBack(m, FACE_BACK2);
+  else if (v.rot === 3) m = mapMovesBack(m, FACE_BACK3);
+  if (v.inv) m = invertMoves(m);
+  return m;
+}
+
+// Phase-1 collection counts (tunable): solutions at minimal depth, then at
+// depth+1/+2/+3. Node budgets per collection run. Raised counts (120/60) were
+// tried and REVERTED: only +3,644 (i004 21->20) for +7.3s runtime (36.9s),
+// too close to the 60s wall for the gain.
+const P1_MIN_SOL = 80, P1_MIN_NODES = 2000000;
+const P1_DEEP_SOL = 40, P1_DEEP_NODES = 1500000;
+// heuristic and phase-1 move list for each. Deduplicated by phase-1 move string.
+// `order` is a fixed permutation of the 18 moves (one per variant), so the DFS
+// finds a different solution set per variant.
+function collectCandidates(vcube, orders) {
+  setCube(vcube);
+  const out = [];
+  const seen = new Set();
+  const harvest = (sols) => {
     for (const p1 of sols) {
+      const key = p1.join(',');
+      if (seen.has(key)) continue;
+      seen.add(key);
       for (const m of p1) applyMove(m);
       const cp = cornerPermOf(CP);
       const eu = edgeUDPermOf(EP);
       const ee = edgeEPermOf(EP);
-      const r2 = phase2Solve(cp, eu, ee, 18, 2000000);
+      out.push({ p1, cp, eu, ee, h: phase2H(cp, eu, ee) });
       for (let i = p1.length - 1; i >= 0; i--) applyMove(INV[p1[i]]);
-      if (r2 === null) continue;
-      const moves = p1.concat(r2.p2.map((j) => P2[j]));
-      const len = moves.length;
-      if (best === null || len < best.len) best = { moves, len };
-      if (best.len <= 19) return true; // good enough, stop early
     }
-    return false;
   };
-  const r1 = phase1Collect(25, 800000);
-  if (r1.sols.length === 0) {
-    const r1c = phase1Collect(1, 800000);
-    if (r1c.sols.length > 0) trySols(r1c.sols);
-    return best === null ? [] : best.moves;
-  }
-  trySols(r1.sols);
-  const d1 = r1.sols[0].length;
-  // A longer phase 1 can give a much shorter phase 2: try depth + 1 and + 2.
-  if (best === null || best.len > 20) {
-    if (d1 < 12) {
-      const r1b = phase1CollectAt(d1 + 1, 15, 1000000);
-      if (r1b.sols.length > 0) trySols(r1b.sols);
+  for (const order of orders) {
+    const r1 = phase1Collect(P1_MIN_SOL, P1_MIN_NODES, order);
+    harvest(r1.sols);
+    const d1 = r1.sols.length > 0 ? r1.sols[0].length : -1;
+    if (d1 > 0) {
+      if (d1 < 12) harvest(phase1CollectAt(d1 + 1, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
+      if (d1 < 11) harvest(phase1CollectAt(d1 + 2, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
+      if (d1 < 10) harvest(phase1CollectAt(d1 + 3, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
     }
   }
-  if (best === null || best.len > 21) {
-    if (d1 < 11) {
-      const r1c = phase1CollectAt(d1 + 2, 15, 1000000);
-      if (r1c.sols.length > 0) trySols(r1c.sols);
+  return out;
+}
+
+// Deterministic per-variant move order: Fisher-Yates with a fixed LCG seed
+// (no Math.random, no clock), so each variant's phase-1 DFS explores a
+// different part of the tree and returns a different solution set.
+const IDENTITY_ORDER = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+function moveOrder(seed) {
+  const a = [];
+  for (let i = 0; i < 18; i++) a.push(i);
+  let s = (seed * 2654435761) >>> 0;
+  for (let i = 17; i > 0; i--) {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    const j = s % (i + 1);
+    const t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+
+// ---------------------------------------------------------------- pre-moves
+// A pre-move P re-roots the search: solve P(cube) with the two-phase
+// machinery, and the full solution is P + (that solution). The phase-1 part
+// P+Q is itself a valid phase-1 solution for the original cube, so pre-move
+// candidates are just extra phase-1 candidates — they add diversity the
+// fixed-order collector misses (it only samples 80 + 40x3 solutions per
+// order, so whole regions of the phase-1 tree go unexplored). Probed cheaply:
+// few solutions, small node budget, base cube only, fixed order.
+// NOTE on direction: the full solution is P FIRST, then the two-phase
+// solution of P(cube) — verified by the kit checker on the practice set.
+const PRE_MOVES_1 = [];
+for (let m = 0; m < 18; m++) PRE_MOVES_1.push([m]);
+
+// Probe pre-moves on the current cube (setCube must have been called with the
+// base cube). Returns candidate objects {p1, cp, eu, ee, h} where p1 includes
+// the pre-move prefix. Deterministic: fixed set, fixed order, fixed budgets.
+// The cube state is restored on return.
+function probePreMoves(preMoves, maxSol, nodeBudget, order) {
+  const out = [];
+  const seen = new Set();
+  for (const P of preMoves) {
+    for (const m of P) applyMove(m);
+    const r = phase1Collect(maxSol, nodeBudget, order);
+    for (const Q of r.sols) {
+      const p1 = P.concat(Q);
+      const key = p1.join(',');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      for (const m of Q) applyMove(m);
+      const cp = cornerPermOf(CP);
+      const eu = edgeUDPermOf(EP);
+      const ee = edgeEPermOf(EP);
+      out.push({ p1, cp, eu, ee, h: phase2H(cp, eu, ee) });
+      for (let i = Q.length - 1; i >= 0; i--) applyMove(INV[Q[i]]);
     }
+    for (let i = P.length - 1; i >= 0; i--) applyMove(INV[P[i]]);
+  }
+  return out;
+}
+
+function solveCube(cube) {
+  let best = null; // {moves, len}
+  let p2Budget = 25000000;
+  const cands = [];
+  for (let vi = 0; vi < VARIANTS.length; vi++) {
+    const vc = variantCube(cube, VARIANTS[vi]);
+    if (vc === null) continue;
+    const list = collectCandidates(vc, [IDENTITY_ORDER, moveOrder(vi + 1)]);
+    for (const c of list) c.v = vi;
+    cands.push(...list);
+  }
+  // Pre-move candidates on the base cube (v = 0: identity map-back).
+  // Singles probed (8 sols @ 100k). Tried and REVERTED (zero gain for added
+  // runtime): two-move pre-moves (+3.2s, +0) and inverse-cube pre-moves
+  // (+3.3s, +0). The single-move probe is the only pre-move that helped
+  // (i008 20->19, +4,862 total).
+  setCube(cube);
+  const pre = probePreMoves(PRE_MOVES_1, 8, 100000, IDENTITY_ORDER);
+  for (const c of pre) c.v = 0;
+  cands.push(...pre);
+  // Deduplicate the pooled candidates by phase-1 move string.
+  {
+    const seen = new Set();
+    for (let i = cands.length - 1; i >= 0; i--) {
+      const k = cands[i].p1.join(',');
+      if (seen.has(k)) cands.splice(i, 1);
+      else seen.add(k);
+    }
+  }
+  cands.sort((a, b) => (a.p1.length + a.h) - (b.p1.length + b.h));
+  for (const c of cands) {
+    const lb = c.p1.length + c.h;
+    if (best !== null && lb >= best.len) break; // sorted: nothing later can improve
+    const maxD = best === null ? 18 : best.len - c.p1.length - 1;
+    if (maxD < c.h) continue;
+    if (p2Budget <= 0) break;
+    const r2 = phase2Solve(c.cp, c.eu, c.ee, maxD, Math.min(2000000, p2Budget));
+    p2Budget -= r2.nodes;
+    if (r2.p2 === null) {
+      if (p2Budget <= 0) break; // global budget spent
+      continue;
+    }
+    const moves = variantMapBack(c.p1.concat(r2.p2.map((j) => P2[j])), VARIANTS[c.v]);
+    const len = moves.length;
+    if (best === null || len < best.len) best = { moves, len };
   }
   if (best === null) {
-    const r1d = phase1Collect(1, 800000);
-    if (r1d.sols.length > 0) trySols(r1d.sols);
+    // Fallback: a single minimal phase-1 solution on the original cube.
+    setCube(cube);
+    const r1 = phase1Collect(1, 800000, IDENTITY_ORDER);
+    for (const p1 of r1.sols) {
+      for (const m of p1) applyMove(m);
+      const r2 = phase2Solve(cornerPermOf(CP), edgeUDPermOf(EP), edgeEPermOf(EP), 18, 2000000);
+      for (let i = p1.length - 1; i >= 0; i--) applyMove(INV[p1[i]]);
+      if (r2.p2 !== null) {
+        const moves = p1.concat(r2.p2.map((j) => P2[j]));
+        if (best === null || moves.length < best.len) best = { moves, len: moves.length };
+      }
+    }
   }
   return best === null ? [] : best.moves;
 }
 
 // Phase-1 collection at one fixed depth (for the depth+1 retry).
-function phase1CollectAt(depth, maxSol, nodeBudget) {
+function phase1CollectAt(depth, maxSol, nodeBudget, order) {
   const nodes = { n: 0 };
   const sols = [];
   const path = [];
@@ -526,7 +756,8 @@ function phase1CollectAt(depth, maxSol, nodeBudget) {
       return sols.length >= maxSol;
     }
     if (d + h > depth) return false;
-    for (let m = 0; m < 18; m++) {
+    for (let k = 0; k < 18; k++) {
+      const m = order[k];
       const f = (m / 3) | 0;
       if (f === prevFace) continue;
       applyMove(m);
