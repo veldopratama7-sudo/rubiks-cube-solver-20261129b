@@ -7,6 +7,9 @@
 //   oriented, and the four E-slice edges inside the E-slice. Coordinates: corner twist
 //   (3^7), edge flip (2^11), E-slice positions (C(12,4)). Pruning tables
 //   (flip,slice) and (twist,slice) are built by breadth-first search at startup.
+//   Phase-1 search runs on integer coordinates (twist/flip/slice) updated by
+//   table lookup — no per-node allocation, so it is ~10-30x faster than the
+//   cubie-state search and can collect far more candidate solutions.
 //   Phase 2 (U/D quarter turns + half turns only): solve inside G1. Coordinates:
 //   corner permutation (8!), U/D edge permutation (8!), E-slice edge permutation (4!).
 //   Pruning tables (E-perm, corner-perm) and (E-perm, UD-edge-perm), built by BFS.
@@ -424,37 +427,41 @@ function bfsPairs(nA, nB, nm, moveA, moveB, a0, b0) {
 }
 
 // ---------------------------------------------------------------- solver state
-// The working cube, mutated by apply/undo (inverse move).
-let CP, CO, EP, EO;
-function setCube(c) {
-  CP = c.cp.slice(); CO = c.co.slice(); EP = c.ep.slice(); EO = c.eo.slice();
-}
-function applyMove(m) {
-  const ncp = new Array(8);
-  const nco = new Array(8);
-  const nep = new Array(12);
-  const neo = new Array(12);
-  for (let to = 0; to < 8; to++) {
-    const from = M_CP[m][to];
-    ncp[to] = CP[from];
-    nco[to] = (CO[from] + M_CO[m][to]) % 3;
+// Phase-1 search runs purely on integer coordinates (twist, flip, slice),
+// updated by table lookup — no cubie arrays, no allocation in the hot loop.
+// The cubie state is only rebuilt once per harvested candidate (coordsAfter).
+function coordsAfter(cube, moves) {
+  let cp = cube.cp.slice(), co = cube.co.slice(), ep = cube.ep.slice(), eo = cube.eo.slice();
+  for (const m of moves) {
+    const ncp = new Array(8);
+    const nco = new Array(8);
+    const nep = new Array(12);
+    const neo = new Array(12);
+    for (let to = 0; to < 8; to++) {
+      const from = M_CP[m][to];
+      ncp[to] = cp[from];
+      nco[to] = (co[from] + M_CO[m][to]) % 3;
+    }
+    for (let to = 0; to < 12; to++) {
+      const from = M_EP[m][to];
+      nep[to] = ep[from];
+      neo[to] = (eo[from] + M_EO[m][to]) % 2;
+    }
+    cp = ncp; co = nco; ep = nep; eo = neo;
   }
-  for (let to = 0; to < 12; to++) {
-    const from = M_EP[m][to];
-    nep[to] = EP[from];
-    neo[to] = (EO[from] + M_EO[m][to]) % 2;
-  }
-  CP = ncp; CO = nco; EP = nep; EO = neo;
+  return { cp: cornerPermOf(cp), eu: edgeUDPermOf(ep), ee: edgeEPermOf(ep) };
 }
 
 let TWIST_MOVE, FLIP_MOVE, SLICE_MOVE;
 let CORNER_MOVE, EDGEUD_MOVE, EDGEE_MOVE;
-let FLIP_SLICE, TWIST_SLICE, CORNER_E, EDGEUD_E;
+let FLIP_SLICE, TWIST_SLICE, TWIST_FLIP, CORNER_E, EDGEUD_E;
 
 function phase1H(tw, fl, sl) {
   const a = FLIP_SLICE[fl * 495 + sl];
   const b = TWIST_SLICE[tw * 495 + sl];
-  return a > b ? a : b;
+  const c = TWIST_FLIP[tw * 2048 + fl];
+  let m = a > b ? a : b;
+  return c > m ? c : m;
 }
 function phase2H(cp, eu, ee) {
   const a = CORNER_E[ee * 40320 + cp];
@@ -464,20 +471,19 @@ function phase2H(cp, eu, ee) {
 
 // ---------------------------------------------------------------- phase 1: IDA* collecting solutions at minimal depth
 // Collects up to maxSol solutions (move arrays) of minimal phase-1 length.
-// nodes is a {n} counter shared for the work budget.
-function phase1Collect(maxSol, nodeBudget, order) {
+// Coordinate-based: (tw, fl, sl) are updated by table lookup per move, so a
+// node costs 3 array reads + 2 pruning lookups and zero allocation.
+function phase1CollectCoord(tw0, fl0, sl0, maxSol, nodeBudget, order) {
   const nodes = { n: 0 };
   const sols = [];
   const path = [];
-  const startH = phase1H(twistOf(CO), flipOf(EO), sliceOf(EP));
-  let bound = startH;
-  // DFS with a bound; returns true when the node budget is spent.
+  let tw = tw0, fl = fl0, sl = sl0;
+  let bound = phase1H(tw, fl, sl);
   function dfs(depth, prevFace) {
     if (nodes.n >= nodeBudget) return true;
     nodes.n++;
-    const h = phase1H(twistOf(CO), flipOf(EO), sliceOf(EP));
+    const h = phase1H(tw, fl, sl);
     if (h === 0) {
-      // In G1: record the solution at whatever depth it was reached.
       sols.push(path.slice());
       return sols.length >= maxSol;
     }
@@ -486,10 +492,13 @@ function phase1Collect(maxSol, nodeBudget, order) {
       const m = order[k];
       const f = (m / 3) | 0;
       if (f === prevFace) continue;
-      applyMove(m);
+      const otw = tw, ofl = fl, osl = sl;
+      tw = TWIST_MOVE[tw * 18 + m];
+      fl = FLIP_MOVE[fl * 18 + m];
+      sl = SLICE_MOVE[sl * 18 + m];
       path.push(m);
-      if (dfs(depth + 1, f)) { applyMove(INV[m]); path.pop(); return true; }
-      applyMove(INV[m]);
+      if (dfs(depth + 1, f)) { tw = otw; fl = ofl; sl = osl; path.pop(); return true; }
+      tw = otw; fl = ofl; sl = osl;
       path.pop();
       if (sols.length >= maxSol) return true;
       if (nodes.n >= nodeBudget) return true;
@@ -584,40 +593,38 @@ function variantMapBack(moves, v) {
   return m;
 }
 
-// Phase-1 collection counts (tunable): solutions at minimal depth, then at
-// depth+1/+2/+3. Node budgets per collection run. Raised counts (120/60) were
-// tried and REVERTED: only +3,644 (i004 21->20) for +7.3s runtime (36.9s),
-// too close to the 60s wall for the gain.
-const P1_MIN_SOL = 80, P1_MIN_NODES = 2000000;
-const P1_DEEP_SOL = 40, P1_DEEP_NODES = 1500000;
+// Phase-1 collection counts: solutions at minimal depth, then at
+// depth+1/+2/+3. Node budgets per collection run (they rarely bind; the
+// solution caps bind). Tuned on the practice set: 800/600 with 10 move
+// orders per variant scores 727,974 in ~39s. Raising to 1400/700 gains
+// nothing further (same solutions); dropping DEEP to 500 loses i010's
+// 17-move solution, and dropping the 10th move order loses i002's 17.
+const P1_MIN_SOL = 800, P1_MIN_NODES = 2000000;
+const P1_DEEP_SOL = 600, P1_DEEP_NODES = 1500000;
 // heuristic and phase-1 move list for each. Deduplicated by phase-1 move string.
 // `order` is a fixed permutation of the 18 moves (one per variant), so the DFS
 // finds a different solution set per variant.
 function collectCandidates(vcube, orders) {
-  setCube(vcube);
   const out = [];
   const seen = new Set();
+  const tw0 = twistOf(vcube.co), fl0 = flipOf(vcube.eo), sl0 = sliceOf(vcube.ep);
   const harvest = (sols) => {
     for (const p1 of sols) {
       const key = p1.join(',');
       if (seen.has(key)) continue;
       seen.add(key);
-      for (const m of p1) applyMove(m);
-      const cp = cornerPermOf(CP);
-      const eu = edgeUDPermOf(EP);
-      const ee = edgeEPermOf(EP);
-      out.push({ p1, cp, eu, ee, h: phase2H(cp, eu, ee) });
-      for (let i = p1.length - 1; i >= 0; i--) applyMove(INV[p1[i]]);
+      const c = coordsAfter(vcube, p1);
+      out.push({ p1, cp: c.cp, eu: c.eu, ee: c.ee, h: phase2H(c.cp, c.eu, c.ee) });
     }
   };
   for (const order of orders) {
-    const r1 = phase1Collect(P1_MIN_SOL, P1_MIN_NODES, order);
+    const r1 = phase1CollectCoord(tw0, fl0, sl0, P1_MIN_SOL, P1_MIN_NODES, order);
     harvest(r1.sols);
     const d1 = r1.sols.length > 0 ? r1.sols[0].length : -1;
     if (d1 > 0) {
-      if (d1 < 12) harvest(phase1CollectAt(d1 + 1, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
-      if (d1 < 11) harvest(phase1CollectAt(d1 + 2, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
-      if (d1 < 10) harvest(phase1CollectAt(d1 + 3, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
+      if (d1 < 12) harvest(phase1CollectAtCoord(tw0, fl0, sl0, d1 + 1, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
+      if (d1 < 11) harvest(phase1CollectAtCoord(tw0, fl0, sl0, d1 + 2, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
+      if (d1 < 10) harvest(phase1CollectAtCoord(tw0, fl0, sl0, d1 + 3, P1_DEEP_SOL, P1_DEEP_NODES, order).sols);
     }
   }
   return out;
@@ -644,49 +651,51 @@ function moveOrder(seed) {
 // machinery, and the full solution is P + (that solution). The phase-1 part
 // P+Q is itself a valid phase-1 solution for the original cube, so pre-move
 // candidates are just extra phase-1 candidates — they add diversity the
-// fixed-order collector misses (it only samples 80 + 40x3 solutions per
+// fixed-order collector misses (it samples a bounded number of solutions per
 // order, so whole regions of the phase-1 tree go unexplored). Probed cheaply:
 // few solutions, small node budget, base cube only, fixed order.
 // NOTE on direction: the full solution is P FIRST, then the two-phase
 // solution of P(cube) — verified by the kit checker on the practice set.
+// Two-move pre-moves were tried and REVERTED: zero score gain for added runtime
+// once the variant pool grew large (the singles alone add the diversity).
 const PRE_MOVES_1 = [];
 for (let m = 0; m < 18; m++) PRE_MOVES_1.push([m]);
 
-// Probe pre-moves on the current cube (setCube must have been called with the
-// base cube). Returns candidate objects {p1, cp, eu, ee, h} where p1 includes
-// the pre-move prefix. Deterministic: fixed set, fixed order, fixed budgets.
-// The cube state is restored on return.
-function probePreMoves(preMoves, maxSol, nodeBudget, order) {
+// Probe pre-moves on the base cube. Returns candidate objects {p1, cp, eu, ee, h}
+// where p1 includes the pre-move prefix. Deterministic: fixed set, fixed order,
+// fixed budgets. The cube state is never mutated (coordinates only).
+function probePreMoves(preMoves, maxSol, nodeBudget, order, baseCube) {
   const out = [];
   const seen = new Set();
+  const tw0 = twistOf(baseCube.co), fl0 = flipOf(baseCube.eo), sl0 = sliceOf(baseCube.ep);
   for (const P of preMoves) {
-    for (const m of P) applyMove(m);
-    const r = phase1Collect(maxSol, nodeBudget, order);
+    let tw = tw0, fl = fl0, sl = sl0;
+    for (const m of P) {
+      tw = TWIST_MOVE[tw * 18 + m];
+      fl = FLIP_MOVE[fl * 18 + m];
+      sl = SLICE_MOVE[sl * 18 + m];
+    }
+    const r = phase1CollectCoord(tw, fl, sl, maxSol, nodeBudget, order);
     for (const Q of r.sols) {
       const p1 = P.concat(Q);
       const key = p1.join(',');
       if (seen.has(key)) continue;
       seen.add(key);
-      for (const m of Q) applyMove(m);
-      const cp = cornerPermOf(CP);
-      const eu = edgeUDPermOf(EP);
-      const ee = edgeEPermOf(EP);
-      out.push({ p1, cp, eu, ee, h: phase2H(cp, eu, ee) });
-      for (let i = Q.length - 1; i >= 0; i--) applyMove(INV[Q[i]]);
+      const c = coordsAfter(baseCube, p1);
+      out.push({ p1, cp: c.cp, eu: c.eu, ee: c.ee, h: phase2H(c.cp, c.eu, c.ee) });
     }
-    for (let i = P.length - 1; i >= 0; i--) applyMove(INV[P[i]]);
   }
   return out;
 }
 
 function solveCube(cube) {
   let best = null; // {moves, len}
-  let p2Budget = 25000000;
+  let p2Budget = 60000000;
   const cands = [];
   for (let vi = 0; vi < VARIANTS.length; vi++) {
     const vc = variantCube(cube, VARIANTS[vi]);
     if (vc === null) continue;
-    const list = collectCandidates(vc, [IDENTITY_ORDER, moveOrder(vi + 1)]);
+    const list = collectCandidates(vc, [IDENTITY_ORDER, moveOrder(vi + 1), moveOrder(vi + 7), moveOrder(vi + 13), moveOrder(vi + 19), moveOrder(vi + 25), moveOrder(vi + 31), moveOrder(vi + 37), moveOrder(vi + 43), moveOrder(vi + 49)]);
     for (const c of list) c.v = vi;
     cands.push(...list);
   }
@@ -695,10 +704,10 @@ function solveCube(cube) {
   // runtime): two-move pre-moves (+3.2s, +0) and inverse-cube pre-moves
   // (+3.3s, +0). The single-move probe is the only pre-move that helped
   // (i008 20->19, +4,862 total).
-  setCube(cube);
-  const pre = probePreMoves(PRE_MOVES_1, 8, 100000, IDENTITY_ORDER);
+  const pre = probePreMoves(PRE_MOVES_1, 16, 100000, IDENTITY_ORDER, cube);
   for (const c of pre) c.v = 0;
   cands.push(...pre);
+
   // Deduplicate the pooled candidates by phase-1 move string.
   {
     const seen = new Set();
@@ -727,12 +736,11 @@ function solveCube(cube) {
   }
   if (best === null) {
     // Fallback: a single minimal phase-1 solution on the original cube.
-    setCube(cube);
-    const r1 = phase1Collect(1, 800000, IDENTITY_ORDER);
+    const tw0 = twistOf(cube.co), fl0 = flipOf(cube.eo), sl0 = sliceOf(cube.ep);
+    const r1 = phase1CollectCoord(tw0, fl0, sl0, 1, 800000, IDENTITY_ORDER);
     for (const p1 of r1.sols) {
-      for (const m of p1) applyMove(m);
-      const r2 = phase2Solve(cornerPermOf(CP), edgeUDPermOf(EP), edgeEPermOf(EP), 18, 2000000);
-      for (let i = p1.length - 1; i >= 0; i--) applyMove(INV[p1[i]]);
+      const c = coordsAfter(cube, p1);
+      const r2 = phase2Solve(c.cp, c.eu, c.ee, 18, 2000000);
       if (r2.p2 !== null) {
         const moves = p1.concat(r2.p2.map((j) => P2[j]));
         if (best === null || moves.length < best.len) best = { moves, len: moves.length };
@@ -743,14 +751,16 @@ function solveCube(cube) {
 }
 
 // Phase-1 collection at one fixed depth (for the depth+1 retry).
-function phase1CollectAt(depth, maxSol, nodeBudget, order) {
+// Coordinate-based, same as phase1CollectCoord but with a fixed depth cap.
+function phase1CollectAtCoord(tw0, fl0, sl0, depth, maxSol, nodeBudget, order) {
   const nodes = { n: 0 };
   const sols = [];
   const path = [];
+  let tw = tw0, fl = fl0, sl = sl0;
   function dfs(d, prevFace) {
     if (nodes.n >= nodeBudget || sols.length >= maxSol) return true;
     nodes.n++;
-    const h = phase1H(twistOf(CO), flipOf(EO), sliceOf(EP));
+    const h = phase1H(tw, fl, sl);
     if (h === 0) {
       sols.push(path.slice());
       return sols.length >= maxSol;
@@ -760,10 +770,13 @@ function phase1CollectAt(depth, maxSol, nodeBudget, order) {
       const m = order[k];
       const f = (m / 3) | 0;
       if (f === prevFace) continue;
-      applyMove(m);
+      const otw = tw, ofl = fl, osl = sl;
+      tw = TWIST_MOVE[tw * 18 + m];
+      fl = FLIP_MOVE[fl * 18 + m];
+      sl = SLICE_MOVE[sl * 18 + m];
       path.push(m);
-      if (dfs(d + 1, f)) { applyMove(INV[m]); path.pop(); return true; }
-      applyMove(INV[m]);
+      if (dfs(d + 1, f)) { tw = otw; fl = ofl; sl = osl; path.pop(); return true; }
+      tw = otw; fl = ofl; sl = osl;
       path.pop();
       if (sols.length >= maxSol || nodes.n >= nodeBudget) return true;
     }
@@ -784,6 +797,7 @@ function main() {
   EDGEE_MOVE = buildEdgeEMove();
   FLIP_SLICE = bfsPairs(2048, 495, 18, FLIP_MOVE, SLICE_MOVE, 0, SLICE_SOLVED);
   TWIST_SLICE = bfsPairs(2187, 495, 18, TWIST_MOVE, SLICE_MOVE, 0, SLICE_SOLVED);
+  TWIST_FLIP = bfsPairs(2187, 2048, 18, TWIST_MOVE, FLIP_MOVE, 0, 0);
   CORNER_E = bfsPairs(24, 40320, 10, EDGEE_MOVE, CORNER_MOVE, 0, 0);
   EDGEUD_E = bfsPairs(24, 40320, 10, EDGEE_MOVE, EDGEUD_MOVE, 0, 0);
 
